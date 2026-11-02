@@ -124,6 +124,8 @@ add_library(
     ${LIBIIO_CAPI_ROOT}/iiod-responder.c
     ${LIBIIO_CAPI_ROOT}/iiod/rw.c
     backend.c
+    backend_table.c
+    iio_capi_adc.c
     iiod/uart.c)
 
 add_library(libiio::capi ALIAS libiio_capi)
