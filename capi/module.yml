@@ -14,7 +14,13 @@ capi_version_requirement: ">=0.9.0"
 
 depends:
   interfaces:
+    # what the port itself runs on
     - uart      # the IIOD transport (iiod/uart.c)
     - alloc
     - time
     - log
+    # the classes its adapters serve, each built when capi has the class
+    - adc
+    - dac
+    - accel
+    - temp
