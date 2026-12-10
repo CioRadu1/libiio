@@ -232,7 +232,7 @@ struct iio_capi_table_ops {
 	int (*read_scans)(void *dev, uint32_t mask, int32_t *values, uint32_t nb_scans);
 	/* Register access, as iio_capi_ext's reg_access (which, given, is
 	 * served instead): what a class adapter has from its CAPI class's
-	 * reg_access op */
+	 * reg_read and reg_write ops */
 	int (*reg_access)(void *dev, uint32_t reg, uint32_t writeval, uint32_t *readval);
 };
 

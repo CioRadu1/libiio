@@ -6,17 +6,20 @@
 
 /*
  * A DAC behind capi_dac as a table device: the table has its channels, a
- * raw write and an output buffer's scans go to capi_dac_chan_write(), and
- * the driver's stream is started and stopped with the buffer when it has
- * one.
+ * raw write goes to capi_dac_chan_write(), and an output buffer's scans to
+ * the driver's stream (capi_dac_write_samples(), encoded as
+ * capi_dac_stream_get_format() says) when it has one, else to
+ * capi_dac_chan_write().
  */
 
 #include <capi_dac.h>
+#include <capi_stream.h>
 #include <errno.h>
 #include <iio_capi_dac.h>
 #include <iio_capi_table.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 static unsigned int dac_chan_index(const struct iio_capi_dac *dac, const struct iio_capi_chan *chan)
 {
@@ -25,31 +28,37 @@ static unsigned int dac_chan_index(const struct iio_capi_dac *dac, const struct 
 
 static int dac_write(struct iio_capi_dac *dac, unsigned int i, int32_t val)
 {
-	/* What capi_dac_chan_write() implementations take. */
-	uint32_t code = (uint32_t)val;
 	int ret;
 
-	ret = capi_dac_chan_write(dac->handles[i], &code, 1);
+	ret = capi_dac_chan_write(dac->handles[i], val);
 	if (ret)
 		return ret;
 
-	dac->last[i] = code;
+	dac->last[i] = val;
 
 	return 0;
 }
 
-/* raw: the code the channel was last written, as the DAC has no read. */
+/* raw: the code the channel outputs, read back from the driver, or as last
+ * written where it has no read. */
 static int dac_read_raw(void *dev, const struct iio_capi_chan *chan, enum iio_capi_info info,
 		int32_t *val, int32_t *val2)
 {
 	const struct iio_capi_dac *dac = dev;
+	unsigned int i = dac_chan_index(dac, chan);
+	int ret;
 
 	(void)val2;
 
 	if (info != IIO_CAPI_INFO_RAW)
 		return -EINVAL;
 
-	*val = (int32_t)dac->last[dac_chan_index(dac, chan)];
+	if (dac->handles[i]->dac_handle->dac_ops->chan_read) {
+		ret = capi_dac_chan_read(dac->handles[i], val);
+		return ret ? ret : IIO_CAPI_VAL_INT;
+	}
+
+	*val = dac->last[i];
 
 	return IIO_CAPI_VAL_INT;
 }
@@ -66,37 +75,91 @@ static int dac_write_raw(void *dev, const struct iio_capi_chan *chan, enum iio_c
 	return dac_write(dac, dac_chan_index(dac, chan), value->val);
 }
 
-/* The driver's stream of the channels in mask, when it has one. */
-static int dac_enable_buffer(void *dev, uint32_t mask, bool enable)
+/* The driver's stream of the channels in mask, in table order: the order
+ * of a scan's values; and how it stores them in its scans. */
+static int dac_stream_enable(struct iio_capi_dac *dac, uint32_t mask)
 {
-	struct iio_capi_dac *dac = dev;
-	const struct capi_dac_ops *ops = dac->handles[0]->dac_handle->dac_ops;
+	struct capi_dac_handle *handle = dac->handles[0]->dac_handle;
+	uint32_t nb = IIO_CAPI_DAC_MAX_CHANNELS;
 	unsigned int i;
 	int ret;
 
-	for (i = 0; i < dac->table.nb_channels; i++) {
-		if (!(mask & (1u << i)))
-			continue;
+	dac->stream_nb_chans = 0;
+	for (i = 0; i < dac->table.nb_channels; i++)
+		if (mask & (1u << i))
+			dac->stream_chans[dac->stream_nb_chans++] = dac->handles[i];
+	dac->stream_mask = mask;
 
-		if (enable && ops->chan_stream_enable)
-			ret = capi_dac_chan_stream_enable(dac->handles[i]);
-		else if (!enable && ops->chan_stream_disable)
-			ret = capi_dac_chan_stream_disable(dac->handles[i]);
-		else
-			ret = 0;
-		if (ret)
-			return ret;
-	}
+	ret = capi_dac_stream_enable(handle, dac->stream_chans, dac->stream_nb_chans);
+	if (ret)
+		return ret;
 
-	return 0;
+	ret = capi_dac_stream_get_format(handle, dac->stream_fmts, &nb, &dac->stream_scan_bytes);
+	if (!ret && (nb != dac->stream_nb_chans || !dac->stream_scan_bytes))
+		ret = -EIO;
+	else if (!ret && dac->stream_scan_bytes > sizeof(dac->stream_buf))
+		ret = -ENOMEM;
+	if (ret)
+		capi_dac_stream_disable(handle);
+
+	return ret;
 }
 
-/* A scan: a capi_dac_chan_write() of each channel in mask. */
+static int dac_enable_buffer(void *dev, uint32_t mask, bool enable)
+{
+	struct iio_capi_dac *dac = dev;
+
+	if (!dac->stream)
+		return 0;
+
+	return enable ? dac_stream_enable(dac, mask)
+		      : capi_dac_stream_disable(dac->handles[0]->dac_handle);
+}
+
+/* One scan, encoded as the driver stores it, queued to its stream. */
+static int dac_queue_scan(struct iio_capi_dac *dac, const int32_t *values)
+{
+	uint32_t k;
+	int ret;
+
+	memset(dac->stream_buf, 0, dac->stream_scan_bytes);
+	for (k = 0; k < dac->stream_nb_chans; k++)
+		capi_stream_encode(&dac->stream_fmts[k], dac->stream_buf, values[k]);
+
+	ret = capi_dac_write_samples(
+			dac->handles[0]->dac_handle, dac->stream_buf, 1, CAPI_STREAM_WAIT_FOREVER);
+	if (ret < 0)
+		return ret;
+
+	return ret == 1 ? 0 : -EIO;
+}
+
+/* A scan: queued to the driver's stream when it has one, else a
+ * capi_dac_chan_write() of each channel in mask. */
 static int dac_write_scan(void *dev, uint32_t mask, const int32_t *values)
 {
 	struct iio_capi_dac *dac = dev;
 	unsigned int i, k = 0;
 	int ret;
+
+	if (dac->stream) {
+		ret = dac_queue_scan(dac, values);
+		if (ret == -EPIPE) {
+			/* The DAC ran out of scans, mostly while the next block
+			 * was being received: a new stream starts with this one. */
+			ret = dac_stream_enable(dac, dac->stream_mask);
+			if (!ret)
+				ret = dac_queue_scan(dac, values);
+		}
+		if (ret)
+			return ret;
+
+		for (i = 0; i < dac->table.nb_channels; i++)
+			if (mask & (1u << i))
+				dac->last[i] = values[k++];
+
+		return 0;
+	}
 
 	for (i = 0; i < dac->table.nb_channels; i++) {
 		if (!(mask & (1u << i)))
@@ -110,28 +173,34 @@ static int dac_write_scan(void *dev, uint32_t mask, const int32_t *values)
 	return 0;
 }
 
-/* direct_reg_access: the DAC's registers */
+/* direct_reg_access: the DAC's registers, read with readval, else written */
 static int dac_reg_access(void *dev, uint32_t reg, uint32_t writeval, uint32_t *readval)
 {
 	struct iio_capi_dac *dac = dev;
+	struct capi_dac_handle *handle = dac->handles[0]->dac_handle;
 
-	return capi_dac_reg_access(dac->handles[0]->dac_handle, reg, writeval, readval);
+	return readval ? capi_dac_reg_read(handle, reg, readval)
+		       : capi_dac_reg_write(handle, reg, writeval);
 }
 
 int iio_capi_dac_init(struct iio_capi_dac *dac, struct capi_dac_chan_handle **chans,
-		const struct iio_capi_chan_desc *descs, unsigned int nb_chans, uint8_t resolution)
+		const struct iio_capi_chan_desc *descs, unsigned int nb_chans)
 {
+	const struct capi_dac_ops *ops;
 	unsigned int i;
 
-	if (!dac || !chans || !nb_chans || nb_chans > IIO_CAPI_DAC_MAX_CHANNELS ||
-			!resolution || resolution > 32 || !chans[0] || !chans[0]->dac_handle ||
-			!chans[0]->dac_handle->dac_ops)
+	if (!dac || !chans || !nb_chans || nb_chans > IIO_CAPI_DAC_MAX_CHANNELS || !chans[0] ||
+			!chans[0]->dac_handle || !chans[0]->dac_handle->dac_ops)
 		return -EINVAL;
+
+	ops = chans[0]->dac_handle->dac_ops;
 
 	for (i = 0; i < nb_chans; i++) {
 		const struct capi_dac_chan_handle *h = chans[i];
 
-		if (!h || h->dac_handle != chans[0]->dac_handle)
+		/* A code: up to 32 bits signed, 31 unsigned (capi_dac.h) */
+		if (!h || h->dac_handle != chans[0]->dac_handle || !h->resolution ||
+				h->resolution > (h->is_signed ? 32 : 31))
 			return -EINVAL;
 
 		dac->chans[i] = (struct iio_capi_chan){
@@ -140,7 +209,8 @@ int iio_capi_dac_init(struct iio_capi_dac *dac, struct capi_dac_chan_handle **ch
 			.output = true,
 			.info = IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_RAW),
 			.scan_index = (int)i,
-			.scan = iio_capi_scan_of(resolution, false, 0, false),
+			/* the codes, as the driver states them */
+			.scan = iio_capi_scan_of(h->resolution, h->is_signed, 0, false),
 		};
 		if (descs)
 			iio_capi_chan_describe(&dac->chans[i], &descs[i]);
@@ -148,6 +218,9 @@ int iio_capi_dac_init(struct iio_capi_dac *dac, struct capi_dac_chan_handle **ch
 	}
 
 	dac->handles = chans;
+	dac->stream = ops->stream_enable && ops->stream_disable && ops->stream_get_format &&
+		      ops->write_samples;
+	dac->stream_nb_chans = 0;
 
 	dac->table.name = NULL;
 	dac->table.dev = dac;
@@ -159,7 +232,7 @@ int iio_capi_dac_init(struct iio_capi_dac *dac, struct capi_dac_chan_handle **ch
 		.enable_buffer = dac_enable_buffer,
 		.write_scan = dac_write_scan,
 	};
-	if (chans[0]->dac_handle->dac_ops->reg_access)
+	if (ops->reg_read || ops->reg_write)
 		dac->ops.reg_access = dac_reg_access;
 	dac->table.ops = &dac->ops;
 	dac->table.info = 0;
@@ -171,14 +244,14 @@ int iio_capi_dac_init(struct iio_capi_dac *dac, struct capi_dac_chan_handle **ch
 
 int iio_capi_dac_register(struct iio_capi_dac *dac, const char *name,
 		struct capi_dac_chan_handle **chans, const struct iio_capi_chan_desc *descs,
-		unsigned int nb_chans, uint8_t resolution, const struct iio_capi_ext *ext)
+		unsigned int nb_chans, const struct iio_capi_ext *ext)
 {
 	int ret;
 
 	if (!name)
 		return -EINVAL;
 
-	ret = iio_capi_dac_init(dac, chans, descs, nb_chans, resolution);
+	ret = iio_capi_dac_init(dac, chans, descs, nb_chans);
 	if (ret)
 		return ret;
 

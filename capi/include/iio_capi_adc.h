@@ -28,6 +28,12 @@ extern "C" {
 #define IIO_CAPI_ADC_MAX_CHANNELS 16
 #endif
 
+/* Room for the scans of a capture as the driver stores them, before they
+ * are decoded: a scan must fit. */
+#ifndef IIO_CAPI_ADC_STREAM_BUF
+#define IIO_CAPI_ADC_STREAM_BUF 128
+#endif
+
 /* One ADC served. Filled by iio_capi_adc_register(); keep it, the channel
  * handles and their configurations for as long as the context exists. */
 struct iio_capi_adc {
@@ -35,16 +41,20 @@ struct iio_capi_adc {
 	struct iio_capi_chan chans[IIO_CAPI_ADC_MAX_CHANNELS];
 	struct iio_capi_table_ops ops;
 	struct capi_adc_chan_handle **handles;
-	/* The stream's channels, in table order */
+	/* The stream's channels, in table order, and how the driver stores
+	 * their codes in a scan */
 	struct capi_adc_chan_handle *stream_chans[IIO_CAPI_ADC_MAX_CHANNELS];
+	struct capi_stream_chan_format stream_fmts[IIO_CAPI_ADC_MAX_CHANNELS];
 	uint32_t stream_nb_chans;
+	uint32_t stream_scan_bytes;
+	uint8_t stream_buf[IIO_CAPI_ADC_STREAM_BUF];
 };
 
 /*
  * Add an ADC to the context. chans are the handles capi_adc_chan_init()
  * gave, all of one ADC, in the order of the channels: their chan_id numbers
- * the channels (voltage<chan_id>), and their resolution, is_signed, shift
- * and big_endian, as the driver set them, are a sample's layout in scans.
+ * the channels (voltage<chan_id>), and their resolution and is_signed, as
+ * the driver set them, are the format of their codes in the buffer.
  *
  * What a channel has follows from the driver's ops, as for every CAPI
  * adapter: scale (mV per code), offset (codes: (raw + offset) * scale is
@@ -52,27 +62,28 @@ struct iio_capi_adc {
  * scale and sampling_frequency writable when it sets them and with an
  * _available list when it lists them.
  *
- * With a driver that streams (stream_enable, stream_disable, read_samples),
- * the buffer's scans are the ADC's conversions, one per sample period,
- * each following the previous one; where scans were lost (-EOVERFLOW: the
+ * With a driver that streams (stream_enable, stream_disable,
+ * stream_get_format, read_samples), the buffer's scans are the ADC's
+ * conversions, one per sample period, each following the previous one,
+ * decoded from the driver's scans as stream_get_format says they are
+ * stored; enabling the buffer fails with -ENOMEM for a scan larger than
+ * IIO_CAPI_ADC_STREAM_BUF bytes. Where scans were lost (-EOVERFLOW: the
  * driver could not keep them while a block was being sent), the stream is
  * restarted, so a capture has a gap there. Without, a scan is a
  * capi_adc_chan_read() of each channel, as fast as the buffer asks.
  *
  * ext is the part's own attributes (on the channels, the device, its buffer,
  * or debug ones), iio_capi_table.h, served after these; NULL for none. The
- * driver's reg_access op, if it has one, is the debug attribute
- * direct_reg_access (ext's reg_access, given, is served instead).
+ * driver's reg_read and reg_write ops, if it has either, are the debug
+ * attribute direct_reg_access (ext's reg_access, given, is served instead).
  *
  * descs says what each channel is (iio_capi_desc.h), descs[i] for chans[i]:
  * its type, number, modifier, differential pair, name, label and address,
- * where capi_adc does not say; NULL for voltage<chan_id> channels. A
- * channel's label, where descs gives none, is the one its driver set on
- * its handle (capi_adc_chan_handle.label), if any.
+ * where capi_adc does not say; NULL for voltage<chan_id> channels.
  *
  * Returns 0, -EINVAL for missing arguments, no channels or more than
  * IIO_CAPI_ADC_MAX_CHANNELS, channels of different ADCs, a resolution of 0
- * or one that does not fit 32 bits with its shift, descriptions
+ * or more than a code holds (32 bits, 31 unsigned), descriptions
  * iio_capi_table_register() refuses (two channels of the same id, a
  * differential one without numbers ...), or what iio_capi_table_register()
  * returns.

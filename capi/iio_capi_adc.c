@@ -7,10 +7,12 @@
 /*
  * An ADC behind capi_adc as a table device: the table has its channels, the
  * values come from capi_adc_chan_read() and the other capi_adc calls, and a
- * capture from the driver's stream (capi_adc_read_samples()) when it has one.
+ * capture from the driver's stream (capi_adc_read_samples(), decoded as
+ * capi_adc_stream_get_format() says) when it has one.
  */
 
 #include <capi_adc.h>
+#include <capi_stream.h>
 #include <errno.h>
 #include <iio_capi_adc.h>
 #include <iio_capi_table.h>
@@ -22,40 +24,28 @@ static unsigned int adc_chan_index(const struct iio_capi_adc *adc, const struct 
 	return (unsigned int)(chan - adc->chans);
 }
 
-/* A code as the driver gives it (capi_adc_chan_read(), a stream's buffer),
- * sign extended when the channel's codes are signed. */
-static int32_t adc_code(const struct capi_adc_chan_handle *h, uint32_t raw)
-{
-	unsigned int bits = h->resolution;
-
-	if (!h->is_signed || bits >= 32)
-		return (int32_t)raw;
-
-	return (int32_t)(raw << (32 - bits)) >> (32 - bits);
-}
-
 static int adc_read(const struct iio_capi_adc *adc, unsigned int i, int32_t *val)
 {
-	/* What capi_adc_chan_read() implementations write. */
-	uint32_t raw;
-	int ret;
-
-	ret = capi_adc_chan_read(adc->handles[i], &raw);
-	if (ret)
-		return ret;
-
-	*val = adc_code(adc->handles[i], raw);
-
-	return 0;
+	return capi_adc_chan_read(adc->handles[i], val);
 }
 
 static int adc_read_raw(void *dev, const struct iio_capi_chan *chan, enum iio_capi_info info,
 		int32_t *val, int32_t *val2)
 {
 	const struct iio_capi_adc *adc = dev;
-	struct capi_adc_chan_handle *h = adc->handles[adc_chan_index(adc, chan)];
+	struct capi_adc_chan_handle *h;
 	struct capi_value v;
 	int ret;
+
+	/* The device's own: the ADC's sample rate, on a part with one */
+	if (!chan) {
+		if (info != IIO_CAPI_INFO_SAMP_FREQ)
+			return -EINVAL;
+		ret = capi_adc_get_samples_hz(adc->handles[0]->adc_handle, &v);
+		return ret ? ret : iio_capi_value(&v, val, val2);
+	}
+
+	h = adc->handles[adc_chan_index(adc, chan)];
 
 	switch (info) {
 	case IIO_CAPI_INFO_RAW:
@@ -66,7 +56,7 @@ static int adc_read_raw(void *dev, const struct iio_capi_chan *chan, enum iio_ca
 		ret = capi_adc_chan_get_scale(h, &v);
 		break;
 	case IIO_CAPI_INFO_OFFSET:
-		ret = capi_adc_chan_get_code_offset(h, &v);
+		ret = capi_adc_chan_get_offset(h, &v);
 		break;
 	case IIO_CAPI_INFO_SAMP_FREQ:
 		/* Hz, as the driver states it */
@@ -84,8 +74,16 @@ static int adc_write_raw(void *dev, const struct iio_capi_chan *chan, enum iio_c
 		const struct capi_value *value)
 {
 	const struct iio_capi_adc *adc = dev;
-	struct capi_adc_chan_handle *h = adc->handles[adc_chan_index(adc, chan)];
-	const struct capi_adc_ops *ops = h->adc_handle->adc_ops;
+	const struct capi_adc_ops *ops = adc->handles[0]->adc_handle->adc_ops;
+	struct capi_adc_chan_handle *h;
+
+	if (!chan) {
+		if (info != IIO_CAPI_INFO_SAMP_FREQ || !ops->set_samples_hz)
+			return -EPERM;
+		return capi_adc_set_samples_hz(adc->handles[0]->adc_handle, value);
+	}
+
+	h = adc->handles[adc_chan_index(adc, chan)];
 
 	switch (info) {
 	case IIO_CAPI_INFO_SAMP_FREQ:
@@ -101,7 +99,14 @@ static int adc_read_avail(void *dev, const struct iio_capi_chan *chan, enum iio_
 		struct capi_value *values, uint32_t *nb)
 {
 	const struct iio_capi_adc *adc = dev;
-	struct capi_adc_chan_handle *h = adc->handles[adc_chan_index(adc, chan)];
+	struct capi_adc_chan_handle *h;
+
+	if (!chan)
+		return info == IIO_CAPI_INFO_SAMP_FREQ ?
+			       capi_adc_get_samples_hz_available(adc->handles[0]->adc_handle, values, nb) :
+			       -EINVAL;
+
+	h = adc->handles[adc_chan_index(adc, chan)];
 
 	switch (info) {
 	case IIO_CAPI_INFO_SCALE:
@@ -134,42 +139,66 @@ static int adc_read_scan(void *dev, uint32_t mask, int32_t *values)
 }
 
 /* The stream of the channels in mask, in table order: the order of a
- * scan's values. */
+ * scan's values; and how the driver stores them in its scans. */
 static int adc_stream_enable(struct iio_capi_adc *adc, uint32_t mask)
 {
+	struct capi_adc_handle *handle = adc->handles[0]->adc_handle;
+	uint32_t nb = IIO_CAPI_ADC_MAX_CHANNELS;
 	unsigned int i;
+	int ret;
 
 	adc->stream_nb_chans = 0;
 	for (i = 0; i < adc->table.nb_channels; i++)
 		if (mask & (1u << i))
 			adc->stream_chans[adc->stream_nb_chans++] = adc->handles[i];
 
-	return capi_adc_stream_enable(adc->handles[0]->adc_handle, adc->stream_chans,
-			adc->stream_nb_chans);
+	ret = capi_adc_stream_enable(handle, adc->stream_chans, adc->stream_nb_chans);
+	if (ret)
+		return ret;
+
+	ret = capi_adc_stream_get_format(handle, adc->stream_fmts, &nb, &adc->stream_scan_bytes);
+	if (!ret && (nb != adc->stream_nb_chans || !adc->stream_scan_bytes))
+		ret = -EIO;
+	else if (!ret && adc->stream_scan_bytes > sizeof(adc->stream_buf))
+		ret = -ENOMEM;
+	if (ret)
+		capi_adc_stream_disable(handle);
+
+	return ret;
 }
 
 static int adc_enable_buffer(void *dev, uint32_t mask, bool enable)
 {
 	struct iio_capi_adc *adc = dev;
 
-	return enable ? adc_stream_enable(adc, mask) :
-			capi_adc_stream_disable(adc->handles[0]->adc_handle);
+	return enable ? adc_stream_enable(adc, mask)
+		      : capi_adc_stream_disable(adc->handles[0]->adc_handle);
 }
 
-/* nb_scans scans of the stream, its codes as the channels lay them out. */
+/* nb_scans scans of the stream: read as the driver stores them, as many as
+ * stream_buf holds at a time, then decoded into the codes of a scan. */
 static int adc_read_stream(struct iio_capi_adc *adc, int32_t *values, uint32_t nb_scans)
 {
-	uint32_t i, n = nb_scans * adc->stream_nb_chans;
+	uint32_t room = sizeof(adc->stream_buf) / adc->stream_scan_bytes;
+	uint32_t n, s, k;
 	int ret;
 
-	/* The codes land in values, then are sign extended in place. */
-	ret = capi_adc_read_samples(adc->handles[0]->adc_handle, (uint32_t *)values, nb_scans);
-	if (ret)
-		return ret;
+	while (nb_scans) {
+		n = nb_scans < room ? nb_scans : room;
+		ret = capi_adc_read_samples(adc->handles[0]->adc_handle, adc->stream_buf, n,
+				CAPI_STREAM_WAIT_FOREVER);
+		if (ret < 0)
+			return ret;
+		if ((uint32_t)ret != n)
+			return -EIO;
 
-	for (i = 0; i < n; i++)
-		values[i] = adc_code(adc->stream_chans[i % adc->stream_nb_chans],
-				(uint32_t)values[i]);
+		for (s = 0; s < n; s++)
+			for (k = 0; k < adc->stream_nb_chans; k++)
+				*values++ = capi_stream_decode(&adc->stream_fmts[k],
+						&adc->stream_buf[s * adc->stream_scan_bytes]);
+
+		nb_scans -= n;
+	}
 
 	return 0;
 }
@@ -193,12 +222,14 @@ static int adc_read_scans(void *dev, uint32_t mask, int32_t *values, uint32_t nb
 	return adc_read_stream(adc, values, nb_scans);
 }
 
-/* direct_reg_access: the ADC's registers */
+/* direct_reg_access: the ADC's registers, read with readval, else written */
 static int adc_reg_access(void *dev, uint32_t reg, uint32_t writeval, uint32_t *readval)
 {
 	struct iio_capi_adc *adc = dev;
+	struct capi_adc_handle *handle = adc->handles[0]->adc_handle;
 
-	return capi_adc_reg_access(adc->handles[0]->adc_handle, reg, writeval, readval);
+	return readval ? capi_adc_reg_read(handle, reg, readval)
+		       : capi_adc_reg_write(handle, reg, writeval);
 }
 
 int iio_capi_adc_init(struct iio_capi_adc *adc, struct capi_adc_chan_handle **chans,
@@ -216,7 +247,7 @@ int iio_capi_adc_init(struct iio_capi_adc *adc, struct capi_adc_chan_handle **ch
 	ops = chans[0]->adc_handle->adc_ops;
 	if (ops->chan_get_scale)
 		info |= IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_SCALE);
-	if (ops->chan_get_code_offset)
+	if (ops->chan_get_offset)
 		info |= IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_OFFSET);
 	if (ops->chan_get_samples_hz)
 		info |= IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_SAMP_FREQ);
@@ -231,8 +262,9 @@ int iio_capi_adc_init(struct iio_capi_adc *adc, struct capi_adc_chan_handle **ch
 	for (i = 0; i < nb_chans; i++) {
 		const struct capi_adc_chan_handle *h = chans[i];
 
+		/* A code: up to 32 bits signed, 31 unsigned (capi_adc.h) */
 		if (!h || h->adc_handle != chans[0]->adc_handle || !h->resolution ||
-				h->resolution + h->shift > 32)
+				h->resolution > (h->is_signed ? 32 : 31))
 			return -EINVAL;
 
 		adc->chans[i] = (struct iio_capi_chan){
@@ -241,15 +273,11 @@ int iio_capi_adc_init(struct iio_capi_adc *adc, struct capi_adc_chan_handle **ch
 			.info = info,
 			.info_avail = avail,
 			.scan_index = (int)i,
-			/* as the driver says its codes are laid out */
-			.scan = iio_capi_scan_of(h->resolution, h->is_signed, h->shift,
-					h->big_endian),
+			/* the codes, as the driver states them */
+			.scan = iio_capi_scan_of(h->resolution, h->is_signed, 0, false),
 		};
 		if (descs)
 			iio_capi_chan_describe(&adc->chans[i], &descs[i]);
-		/* What the driver says the channel is, unless descs says */
-		if (!adc->chans[i].label)
-			adc->chans[i].label = h->label;
 	}
 
 	adc->handles = chans;
@@ -265,15 +293,23 @@ int iio_capi_adc_init(struct iio_capi_adc *adc, struct capi_adc_chan_handle **ch
 		.read_avail = adc_read_avail,
 		.read_scan = adc_read_scan,
 	};
-	if (ops->stream_enable && ops->stream_disable && ops->read_samples) {
+	if (ops->stream_enable && ops->stream_disable && ops->stream_get_format &&
+			ops->read_samples) {
 		adc->ops.read_scans = adc_read_scans;
 		adc->ops.enable_buffer = adc_enable_buffer;
 	}
-	if (ops->reg_access)
+	if (ops->reg_read || ops->reg_write)
 		adc->ops.reg_access = adc_reg_access;
 	adc->table.ops = &adc->ops;
+	/* A part with a rate of the ADC, not per channel (capi_adc.h): the
+	 * device's sampling_frequency */
 	adc->table.info = 0;
 	adc->table.info_avail = 0;
+	if (ops->get_samples_hz && !ops->chan_get_samples_hz) {
+		adc->table.info = IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_SAMP_FREQ);
+		if (ops->set_samples_hz && ops->get_samples_hz_available)
+			adc->table.info_avail = IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_SAMP_FREQ);
+	}
 	adc->table.ext = NULL;
 
 	return 0;
