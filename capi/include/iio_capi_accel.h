@@ -14,12 +14,13 @@
  * axis) and filter_high_pass_3db_frequency (Hz), each there when the driver has its getter and writable when it has
  * its setter, plus <attribute>_available lists for the writable ones the
  * driver lists (sampling_frequency, the high-pass filter); sampling_frequency
- * is the device's instead, as a device attribute, when the driver says its
- * ODR is device-wide (odr_device_wide), in a buffer of whole
- * scans laid out as the part's registers hold the codes (the handle's
- * resolution, shift and big_endian: be:s20/32>>4 for the ADXL355).
+ * in a buffer of whole scans of the codes (the handle's resolution, two's
+ * complement: le:s20/32>>0 for the ADXL355).
  *
- * With a driver that streams (stream_enable, stream_disable, read_samples),
+ * With a driver that streams (stream_enable, stream_disable,
+ * stream_get_format, read_samples), decoded from the driver's scans as
+ * stream_get_format says they are stored (a scan larger than
+ * IIO_CAPI_ACCEL_STREAM_BUF bytes: -ENOMEM when the buffer is enabled),
  * the buffer's scans are the part's samples, one per sampling_frequency
  * period, each following the previous one; where samples were lost (the
  * part's FIFO filled up while a block was being sent), the stream is
@@ -47,20 +48,32 @@ extern "C" {
 /* One accelerometer served. Filled by iio_capi_accel_init() or
  * iio_capi_accel_register(); keep it and the handle for as long as the
  * context exists. */
+/* Room for the scans of a capture as the driver stores them, before they
+ * are decoded: a scan must fit. */
+#ifndef IIO_CAPI_ACCEL_STREAM_BUF
+#define IIO_CAPI_ACCEL_STREAM_BUF 96
+#endif
+
 struct iio_capi_accel {
 	struct iio_capi_table_device table;
 	struct iio_capi_chan chans[IIO_CAPI_ACCEL_NB_CHANNELS];
 	struct iio_capi_table_ops ops;
 	struct capi_accel_handle *handle;
+	/* How the driver stores the streamed axes in a scan */
+	struct capi_stream_chan_format stream_fmts[IIO_CAPI_ACCEL_NB_CHANNELS];
+	uint32_t stream_nb_axes;
+	uint32_t stream_scan_bytes;
+	uint8_t stream_buf[IIO_CAPI_ACCEL_STREAM_BUF];
 };
 
 /*
  * Fill accel's table for an accelerometer, not registered: for
  * iio_capi_part_register(). handle is what capi_accel_init() gave; its
  * resolution is the bits of a sample. scale and sampling_frequency are
- * there when the driver has get_scale and get_odr; sampling_frequency is
- * writable when it has set_odr. The driver's reg_access op, if it has one,
- * is the debug attribute direct_reg_access. Returns 0, or -EINVAL for
+ * there when the driver has get_scale and get_samples_hz; sampling_frequency
+ * is writable when it has set_samples_hz. The driver's reg_read and
+ * reg_write ops, if it has either, are the debug attribute
+ * direct_reg_access. Returns 0, or -EINVAL for
  * missing arguments, a driver without read_raw, or a resolution of 0 or
  * over 32.
  */
