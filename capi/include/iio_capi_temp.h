@@ -6,22 +6,20 @@
 
 /*
  * Serves temperature sensors behind capi_temp (any driver's capi_temp_ops)
- * as IIO temp channels: raw, scale (millidegrees
- * Celsius per code) and offset (codes), (raw + offset) * scale being the
- * temperature in millidegrees Celsius, with a driver that has get_raw,
- * get_scale and get_offset; else input (millidegrees Celsius).
+ * as IIO temp channels: raw, scale (millidegrees Celsius per code) and
+ * offset (codes), (raw + offset) * scale being the temperature in
+ * millidegrees Celsius. The driver has read_raw and get_scale.
  *
  * With a driver that has them, a channel also has thermocouple_type (a
  * letter, writable when the driver sets it) and oversampling_ratio
  * (writable when the driver sets it, with a list when it gives one).
  *
- * A channel is named from its handle as IIO names it: its kind the
- * modifier (temp_ambient, temp_object), its number when it is indexed
- * (temp0, temp1_object), plain temp for a part's one sensor.
+ * One sensor is the channel temp; several are temp0, temp1 ... in the
+ * order of the handles.
  *
  * The channels are a device of their own (iio_capi_temp_register()), whose
- * buffer has the raw code of each sensor whose driver gives it and its
- * layout (resolution ...); or those of a part that is more classes, its
+ * buffer has the raw code of each sensor whose driver gives its resolution;
+ * or those of a part that is more classes, its
  * temperature sensor beside its accelerometer (an ADXL355:
  * iio_capi_temp_init(), then iio_capi_part.h).
  */
@@ -55,14 +53,13 @@ struct iio_capi_temp {
  * Fill temp's table for temperature sensors, a channel each, in the order
  * of handles (what capi_temp_init() gave; the array is copied), not
  * registered: for iio_capi_part_register(). The table has a buffer when a
- * sensor's driver gives its raw code and layout; a scan is the codes of
- * the sensors in it, read one after the other, as fast as the buffer
- * asks. With one sensor, its driver's reg_access op, if it has one, is
+ * sensor's driver gives its resolution; a scan is the codes of the sensors
+ * in it, read one after the other, as fast as the buffer asks. With one
+ * sensor, its driver's reg_read and reg_write ops, if it has them, are
  * the debug attribute direct_reg_access (with several, none: whose would
  * it be?). Returns 0, or -EINVAL for missing arguments, no handle or more
- * than IIO_CAPI_TEMP_MAX_CHANNELS, a driver with neither get_temp nor
- * get_raw, get_scale and get_offset, or two sensors that would have the
- * same channel name.
+ * than IIO_CAPI_TEMP_MAX_CHANNELS, or a driver without read_raw and
+ * get_scale.
  */
 int iio_capi_temp_init(struct iio_capi_temp *temp, struct capi_temp_handle *const *handles,
 		unsigned int nb_handles);

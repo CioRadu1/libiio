@@ -6,8 +6,8 @@
 
 /*
  * Temperature sensors behind capi_temp as table channels: the values come
- * from capi_temp_get_raw(), _get_scale(), _get_offset() or _get_temp(); a
- * scan is the raw codes.
+ * from capi_temp_read_raw(), _get_scale() and _get_offset(); a scan is the
+ * raw codes.
  */
 
 #include <capi_temp.h>
@@ -16,50 +16,33 @@
 #include <iio_capi_temp.h>
 #include <stdint.h>
 
-static bool temp_is_linear(const struct capi_temp_ops *ops)
-{
-	return ops->get_raw && ops->get_scale && ops->get_offset;
-}
+/* The thermocouple types' letters, in enum capi_temp_tc_type's order. */
+static const char temp_tc_letters[CAPI_TEMP_TC_TYPE_COUNT + 1] = "BEJKNRST";
 
 /* Whether a driver gives what puts its sensor in scans: its raw code and
- * the code's layout. */
+ * the code's bits. */
 static bool temp_scannable(const struct capi_temp_handle *handle)
 {
-	return handle && handle->ops && handle->ops->get_raw && handle->resolution &&
-	       handle->resolution + handle->shift <= 32;
+	return handle && handle->ops && handle->ops->read_raw && handle->resolution &&
+	       handle->resolution <= 32;
 }
 
-/* The channel's modifier: the sensor's kind. */
-static enum iio_capi_chan_modifier temp_modifier(enum capi_temp_kind kind)
-{
-	switch (kind) {
-	case CAPI_TEMP_KIND_AMBIENT:
-		return IIO_CAPI_MOD_TEMP_AMBIENT;
-	case CAPI_TEMP_KIND_OBJECT:
-		return IIO_CAPI_MOD_TEMP_OBJECT;
-	default:
-		return IIO_CAPI_MOD_NONE;
-	}
-}
-
-/* Fill chan for handle, named from it, in scans at scan_index (the raw
- * code, as the handle's layout has it) or not (-1); 0, or -EINVAL for a
- * driver with neither get_temp nor get_raw, get_scale and get_offset. */
-static int temp_chan(struct capi_temp_handle *handle, struct iio_capi_chan *chan,
+/* Fill chan for handle, temp<channel> or plain temp (-1), in scans at
+ * scan_index (the raw code) or not (-1); 0, or -EINVAL for a driver
+ * without read_raw and get_scale. */
+static int temp_chan(struct capi_temp_handle *handle, struct iio_capi_chan *chan, int channel,
 		int scan_index)
 {
 	uint32_t info;
 
-	if (!handle || !handle->ops || !chan || (unsigned int)handle->kind > CAPI_TEMP_KIND_OBJECT)
+	if (!handle || !handle->ops || !chan)
+		return -EINVAL;
+	if (!handle->ops->read_raw || !handle->ops->get_scale)
 		return -EINVAL;
 
-	if (temp_is_linear(handle->ops))
-		info = IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_RAW) | IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_SCALE) |
-		       IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_OFFSET);
-	else if (handle->ops->get_temp)
-		info = IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_PROCESSED);
-	else
-		return -EINVAL;
+	/* without get_offset, capi_temp_get_offset() gives 0 */
+	info = IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_RAW) | IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_SCALE) |
+	       IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_OFFSET);
 
 	if (handle->ops->get_tc_type)
 		info |= IIO_CAPI_INFO_BIT(IIO_CAPI_INFO_THERMOCOUPLE_TYPE);
@@ -68,9 +51,8 @@ static int temp_chan(struct capi_temp_handle *handle, struct iio_capi_chan *chan
 
 	*chan = (struct iio_capi_chan){
 		.type = IIO_CAPI_TEMP,
-		/* temp, temp<n>, temp_<kind>, temp<n>_<kind> */
-		.channel = handle->indexed ? handle->channel : -1,
-		.modifier = temp_modifier(handle->kind),
+		.channel = channel,
+		.modifier = IIO_CAPI_MOD_NONE,
 		.info = info,
 		/* a list of the ratios a writable one takes */
 		.info_avail = handle->ops->get_oversampling && handle->ops->set_oversampling &&
@@ -83,13 +65,12 @@ static int temp_chan(struct capi_temp_handle *handle, struct iio_capi_chan *chan
 	if (scan_index < 0)
 		return 0;
 
-	/* In scans: the raw code, laid out as the part's registers hold it */
+	/* In scans: the raw code, right-aligned in CPU byte order */
 	if (!temp_scannable(handle))
 		return -EINVAL;
 
 	chan->scan_index = scan_index;
-	chan->scan = iio_capi_scan_of(handle->resolution, handle->is_signed, handle->shift,
-			handle->big_endian);
+	chan->scan = iio_capi_scan_of(handle->resolution, handle->is_signed, 0, false);
 
 	return 0;
 }
@@ -103,7 +84,7 @@ static int temp_read(struct capi_temp_handle *handle, enum iio_capi_info info, i
 
 	switch (info) {
 	case IIO_CAPI_INFO_RAW:
-		ret = capi_temp_get_raw(handle, val);
+		ret = capi_temp_read_raw(handle, val);
 		return ret ? ret : IIO_CAPI_VAL_INT;
 	case IIO_CAPI_INFO_SCALE:
 		/* m°C per code, as the driver states it */
@@ -113,16 +94,15 @@ static int temp_read(struct capi_temp_handle *handle, enum iio_capi_info info, i
 		/* codes, as the driver states it */
 		ret = capi_temp_get_offset(handle, &v);
 		return ret ? ret : iio_capi_value(&v, val, val2);
-	case IIO_CAPI_INFO_PROCESSED:
-		ret = capi_temp_get_temp(handle, val);
-		return ret ? ret : IIO_CAPI_VAL_INT;
 	case IIO_CAPI_INFO_THERMOCOUPLE_TYPE: {
-		char type;
+		enum capi_temp_tc_type type;
 
 		ret = capi_temp_get_tc_type(handle, &type);
 		if (ret)
 			return ret;
-		*val = (unsigned char)type;
+		if ((unsigned int)type >= CAPI_TEMP_TC_TYPE_COUNT)
+			return -EIO;
+		*val = (unsigned char)temp_tc_letters[type];
 		return IIO_CAPI_VAL_CHAR;
 	}
 	case IIO_CAPI_INFO_OVERSAMPLING_RATIO: {
@@ -144,13 +124,17 @@ static int temp_write(struct capi_temp_handle *handle, enum iio_capi_info info,
 		const struct capi_value *value)
 {
 	const struct capi_temp_ops *ops = handle->ops;
+	unsigned int type;
 
 	switch (info) {
 	case IIO_CAPI_INFO_THERMOCOUPLE_TYPE:
 		if (!ops->set_tc_type)
 			return -EPERM;
 		/* the letter, as the table takes a character */
-		return capi_temp_set_tc_type(handle, (char)value->val);
+		for (type = 0; type < CAPI_TEMP_TC_TYPE_COUNT; type++)
+			if (value->val == temp_tc_letters[type])
+				return capi_temp_set_tc_type(handle, (enum capi_temp_tc_type)type);
+		return -EINVAL;
 	case IIO_CAPI_INFO_OVERSAMPLING_RATIO:
 		if (!ops->set_oversampling)
 			return -EPERM;
@@ -240,7 +224,7 @@ static int temp_read_scan(void *dev, uint32_t mask, int32_t *values)
 		if (!(mask & (1u << i)))
 			continue;
 
-		ret = capi_temp_get_raw(temp->handles[i], &values[k++]);
+		ret = capi_temp_read_raw(temp->handles[i], &values[k++]);
 		if (ret)
 			return ret;
 	}
@@ -248,40 +232,33 @@ static int temp_read_scan(void *dev, uint32_t mask, int32_t *values)
 	return 0;
 }
 
-/* Two channels would have the same id. */
-static bool temp_same_name(const struct iio_capi_chan *a, const struct iio_capi_chan *b)
-{
-	return a->modifier == b->modifier && a->channel == b->channel;
-}
-
 /* direct_reg_access: the registers of the one sensor */
 static int temp_reg_access(void *dev, uint32_t reg, uint32_t writeval, uint32_t *readval)
 {
 	struct iio_capi_temp *temp = dev;
 
-	return capi_temp_reg_access(temp->handles[0], reg, writeval, readval);
+	return readval ? capi_temp_reg_read(temp->handles[0], reg, readval)
+		       : capi_temp_reg_write(temp->handles[0], reg, writeval);
 }
 
 int iio_capi_temp_init(struct iio_capi_temp *temp, struct capi_temp_handle *const *handles,
 		unsigned int nb_handles)
 {
-	unsigned int i, j;
+	unsigned int i;
 	int ret, scan = 0;
 
 	if (!temp || !handles || !nb_handles || nb_handles > IIO_CAPI_TEMP_MAX_CHANNELS)
 		return -EINVAL;
 
 	for (i = 0; i < nb_handles; i++) {
-		/* in scans, in order, when its driver gives the raw code */
-		ret = temp_chan(handles[i], &temp->chans[i], temp_scannable(handles[i]) ? scan : -1);
+		/* temp for one sensor, temp<i> for several; in scans, in order,
+		 * when its driver gives the raw code */
+		ret = temp_chan(handles[i], &temp->chans[i], nb_handles > 1 ? (int)i : -1,
+				temp_scannable(handles[i]) ? scan : -1);
 		if (ret)
 			return ret;
 		if (temp->chans[i].scan_index >= 0)
 			scan++;
-
-		for (j = 0; j < i; j++)
-			if (temp_same_name(&temp->chans[i], &temp->chans[j]))
-				return -EINVAL;
 
 		temp->handles[i] = handles[i];
 	}
@@ -293,7 +270,7 @@ int iio_capi_temp_init(struct iio_capi_temp *temp, struct capi_temp_handle *cons
 		.read_scan = scan ? temp_read_scan : NULL,
 	};
 	/* One part's registers: with several sensors, whose would they be? */
-	if (nb_handles == 1 && handles[0]->ops && handles[0]->ops->reg_access)
+	if (nb_handles == 1 && (handles[0]->ops->reg_read || handles[0]->ops->reg_write))
 		temp->ops.reg_access = temp_reg_access;
 
 	temp->table.name = NULL;
